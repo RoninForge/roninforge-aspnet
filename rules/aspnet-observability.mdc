@@ -1,0 +1,203 @@
+---
+description: "ASP.NET Core observability: structured logging with LoggerMessage source-gen, OpenTelemetry tracing/metrics, HealthChecks, output caching, HybridCache, BackgroundService + Channel<T> patterns."
+globs: ["**/*.cs"]
+---
+
+# ASP.NET Core Observability + Resilience
+
+## Structured logging with message templates
+
+```csharp
+public sealed class OrderService(ILogger<OrderService> logger) {
+    public async Task<Order> CreateAsync(CreateOrder req, CancellationToken ct) {
+        logger.LogInformation("Creating order for SKU {Sku} qty {Qty}", req.Sku, req.Qty);
+        // ...
+        return order;
+    }
+}
+```
+
+Message templates capture structured properties (`Sku`, `Qty`) that flow into sinks (Seq, Elastic, OTel collector). Never interpolate `$"..."` - that destroys the structure.
+
+## LoggerMessage source generator for hot paths
+
+```csharp
+public static partial class Log {
+    [LoggerMessage(Level = LogLevel.Information, Message = "Created order {OrderId} for {UserId}")]
+    public static partial void OrderCreated(this ILogger logger, int orderId, int userId);
+
+    [LoggerMessage(Level = LogLevel.Warning, Message = "Inventory low for SKU {Sku}: {Available} remaining")]
+    public static partial void InventoryLow(this ILogger logger, string sku, int available);
+}
+
+// usage
+logger.OrderCreated(order.Id, order.UserId);
+```
+
+Source-generated logger methods are zero-allocation when the level is disabled and produce identical structured output to message-template calls.
+
+## OpenTelemetry: tracing + metrics + OTLP exporter
+
+```csharp
+// Program.cs
+builder.Services.AddOpenTelemetry()
+    .ConfigureResource(r => r.AddService("orders-api"))
+    .WithTracing(t => t
+        .AddAspNetCoreInstrumentation()
+        .AddHttpClientInstrumentation()
+        .AddEntityFrameworkCoreInstrumentation()
+        .AddOtlpExporter())
+    .WithMetrics(m => m
+        .AddAspNetCoreInstrumentation()
+        .AddHttpClientInstrumentation()
+        .AddRuntimeInstrumentation()
+        .AddOtlpExporter());
+```
+
+By default the OTLP exporter ships to `http://localhost:4317`. Override with `OTEL_EXPORTER_OTLP_ENDPOINT`.
+
+## HealthChecks
+
+```csharp
+builder.Services.AddHealthChecks()
+    .AddNpgSql(builder.Configuration.GetConnectionString("Db")!)
+    .AddRedis(builder.Configuration.GetConnectionString("Redis")!)
+    .AddCheck<CustomCheck>("custom");
+
+var app = builder.Build();
+
+app.MapHealthChecks("/healthz");
+app.MapHealthChecks("/readyz", new HealthCheckOptions {
+    Predicate = c => c.Tags.Contains("ready")
+});
+```
+
+`/healthz` for liveness (is the process alive?), `/readyz` for readiness (can it serve traffic?). Kubernetes probes hit these.
+
+## HybridCache (new in .NET 9)
+
+Two-tier L1 in-process + L2 distributed, stampede protection, tag-based invalidation.
+
+Package: `Microsoft.Extensions.Caching.Hybrid` (`dotnet add package Microsoft.Extensions.Caching.Hybrid`).
+Namespace: `using Microsoft.Extensions.Caching.Hybrid;`.
+
+```csharp
+// Program.cs
+builder.Services.AddHybridCache(o => o.DefaultEntryOptions = new() {
+    Expiration = TimeSpan.FromMinutes(5),
+    LocalCacheExpiration = TimeSpan.FromMinutes(1)
+});
+
+// usage
+public sealed class UserReader(HybridCache cache, AppDb db) {
+    public ValueTask<User?> GetAsync(int id, CancellationToken ct) =>
+        cache.GetOrCreateAsync($"user:{id}",
+            async token => await db.Users.AsNoTracking().FirstOrDefaultAsync(u => u.Id == id, token),
+            cancellationToken: ct);
+
+    public ValueTask InvalidateAsync(int id, CancellationToken ct) =>
+        cache.RemoveAsync($"user:{id}", ct);
+
+    // tag-based invalidation - flush every entry tagged "users"
+    public ValueTask InvalidateAllUsersAsync(CancellationToken ct) =>
+        cache.RemoveByTagAsync("users", ct);
+}
+```
+
+Replaces hand-rolled `IMemoryCache` + `IDistributedCache` combos. Pair with Redis for the L2 layer in multi-replica deployments.
+
+## Output caching
+
+```csharp
+builder.Services.AddOutputCache();
+app.UseOutputCache();
+
+app.MapGet("/api/products", async (AppDb db, CancellationToken ct) =>
+    await db.Products.AsNoTracking().Select(p => new ProductDto(p.Id, p.Name)).ToListAsync(ct))
+   .CacheOutput(p => p.Expire(TimeSpan.FromMinutes(1)).Tag("products"));
+```
+
+Invalidate by tag from anywhere with `IOutputCacheStore`:
+
+```csharp
+public sealed class ProductService(AppDb db, IOutputCacheStore cache) {
+    public async Task CreateAsync(CreateProduct req, CancellationToken ct) {
+        db.Products.Add(new Product { Name = req.Name });
+        await db.SaveChangesAsync(ct);
+        await cache.EvictByTagAsync("products", ct);
+    }
+}
+```
+
+Output caching is for full HTTP responses (idempotent GETs). HybridCache is for arbitrary application data.
+
+## BackgroundService for hosted workers
+
+```csharp
+public sealed class OrderProcessor(IServiceScopeFactory scopes, ILogger<OrderProcessor> logger) : BackgroundService {
+
+    protected override async Task ExecuteAsync(CancellationToken ct) {
+        while (!ct.IsCancellationRequested) {
+            try {
+                using var scope = scopes.CreateScope();
+                var db = scope.ServiceProvider.GetRequiredService<AppDb>();
+                await ProcessBatchAsync(db, ct);
+            } catch (Exception ex) when (!ct.IsCancellationRequested) {
+                logger.LogError(ex, "Order processor failed; retrying in 30s");
+            }
+            await Task.Delay(TimeSpan.FromSeconds(30), ct);
+        }
+    }
+}
+
+builder.Services.AddHostedService<OrderProcessor>();
+```
+
+Catch and log exceptions inside the loop - an unhandled exception crashes the host. The `when (!ct.IsCancellationRequested)` clause re-raises `OperationCanceledException` during shutdown so the loop exits cleanly.
+
+## Channel<T> for queue patterns
+
+For producer/consumer in-process, `System.Threading.Channels` is the idiomatic primitive.
+
+```csharp
+public sealed class EmailQueue {
+    private readonly Channel<EmailJob> _channel = Channel.CreateBounded<EmailJob>(1000);
+
+    public ValueTask EnqueueAsync(EmailJob job, CancellationToken ct) =>
+        _channel.Writer.WriteAsync(job, ct);
+
+    public IAsyncEnumerable<EmailJob> Drain(CancellationToken ct) =>
+        _channel.Reader.ReadAllAsync(ct);
+}
+
+public sealed class EmailWorker(EmailQueue queue, IEmailer email, ILogger<EmailWorker> logger) : BackgroundService {
+    protected override async Task ExecuteAsync(CancellationToken ct) {
+        await foreach (var job in queue.Drain(ct)) {
+            try { await email.SendAsync(job, ct); }
+            catch (Exception ex) { logger.LogError(ex, "Send failed for {To}", job.To); }
+        }
+    }
+}
+```
+
+Bounded channels apply back-pressure - producers block when full instead of accumulating unbounded memory.
+
+## Resilience pipelines for HttpClient
+
+```csharp
+builder.Services.AddHttpClient<StripeClient>()
+    .AddStandardResilienceHandler();  // retry + timeout + circuit breaker + hedging
+```
+
+Customise:
+
+```csharp
+builder.Services.AddHttpClient<StripeClient>()
+    .AddStandardResilienceHandler(o => {
+        o.Retry.MaxRetryAttempts = 5;
+        o.AttemptTimeout.Timeout = TimeSpan.FromSeconds(5);
+        o.CircuitBreaker.FailureRatio = 0.2;
+    });
+```
+
+`Microsoft.Extensions.Http.Resilience` replaces hand-wired Polly for the common cases. Use Polly directly only when the resilience strategy is non-standard.

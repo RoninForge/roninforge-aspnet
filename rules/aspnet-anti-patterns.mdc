@@ -1,0 +1,309 @@
+---
+description: "ASP.NET Core / .NET anti-pattern detector. Catches Startup.cs, sync-over-async (.Result/.Wait), Newtonsoft.Json, new HttpClient, IActionResult overuse, tracking queries on reads, returning IEnumerable from EF, N+1 with Include, captive DI dependencies, CORS AllowAnyOrigin + AllowCredentials, static mutable state in controllers, hand-rolled JWT signing, hardcoded secrets, missing CancellationToken, string-interpolated log messages, misapplied ConfigureAwait(false), Swashbuckle in .NET 9, missing await using on IAsyncDisposable, Task.Run wrapping async, leftover Newtonsoft package references."
+alwaysApply: true
+---
+
+# ASP.NET Core / .NET Anti-Patterns
+
+Reject these patterns. Each entry has a BAD example and the CORRECT replacement.
+
+## 1. `Startup.cs` instead of top-level `Program.cs`
+
+```csharp
+// BAD - obsolete since .NET 6 templates
+public class Startup {
+    public void ConfigureServices(IServiceCollection s) { ... }
+    public void Configure(IApplicationBuilder app, IWebHostEnvironment env) { ... }
+}
+
+// CORRECT
+var builder = WebApplication.CreateBuilder(args);
+builder.Services.AddOpenApi();
+var app = builder.Build();
+app.MapOpenApi();
+app.Run();
+```
+
+## 2. Sync-over-async: `.Result`, `.Wait()`, `.GetAwaiter().GetResult()`
+
+Causes thread-pool starvation, deadlocks in legacy hosts, and unnecessary allocations.
+
+```csharp
+// BAD
+var user = db.Users.FirstOrDefault(u => u.Id == id);              // sync inside async handler
+var json = httpClient.GetStringAsync(url).Result;                  // deadlock risk
+var result = SomeAsync().GetAwaiter().GetResult();                 // same
+
+// CORRECT
+var user = await db.Users.FirstOrDefaultAsync(u => u.Id == id, ct);
+var json = await httpClient.GetStringAsync(url, ct);
+var result = await SomeAsync();
+```
+
+## 3. `new HttpClient()` per call
+
+```csharp
+// BAD - leaks sockets under load
+public async Task<string> GetAsync(string url) {
+    using var c = new HttpClient();
+    return await c.GetStringAsync(url);
+}
+
+// CORRECT - register typed client, inject HttpClient
+builder.Services.AddHttpClient<GithubClient>(c => c.BaseAddress = new("https://api.github.com"));
+
+public sealed class GithubClient(HttpClient http) {
+    public Task<string> GetAsync(string path, CancellationToken ct) => http.GetStringAsync(path, ct);
+}
+```
+
+## 4. Newtonsoft.Json when System.Text.Json fits
+
+```csharp
+// BAD
+var json = JsonConvert.SerializeObject(dto, new JsonSerializerSettings { ContractResolver = ... });
+services.AddControllers().AddNewtonsoftJson();
+
+// CORRECT
+var json = JsonSerializer.Serialize(dto, AppJsonContext.Default.OrderDto);
+```
+
+Use `Newtonsoft.Json` only when the project has a Newtonsoft-shaped dependency (legacy serialization contract, polymorphic deserialization that STJ does not yet support, etc).
+
+## 5. `IActionResult` returning everywhere
+
+```csharp
+// BAD - kills OpenAPI typing
+public async Task<IActionResult> Get(int id) {
+    var user = await service.FindAsync(id);
+    return user is null ? NotFound() : Ok(user);
+}
+
+// CORRECT (controllers)
+public async Task<ActionResult<UserDto>> Get(int id) { ... }
+
+// CORRECT (Minimal APIs)
+app.MapGet("/users/{id:int}", async Task<Results<Ok<UserDto>, NotFound>> (int id, AppDb db, CancellationToken ct) =>
+    await db.Users.FindAsync([id], ct) is { } u ? TypedResults.Ok(ToDto(u)) : TypedResults.NotFound());
+```
+
+## 6. Tracking queries on read paths
+
+EF Core tracks by default. For read-only queries, this is wasted memory and CPU.
+
+```csharp
+// BAD
+var users = await db.Users.Where(u => u.Active).ToListAsync(ct);
+
+// CORRECT
+var users = await db.Users.AsNoTracking().Where(u => u.Active).ToListAsync(ct);
+
+// BETTER - project to DTO, skip the entity load entirely
+var dtos = await db.Users.Where(u => u.Active)
+    .Select(u => new UserDto(u.Id, u.Email))
+    .ToListAsync(ct);
+```
+
+## 7. Returning `IEnumerable<T>` from EF queries
+
+Deferred execution means the query runs when the caller iterates, possibly after the `DbContext` is disposed.
+
+```csharp
+// BAD
+public IEnumerable<User> GetActive() => db.Users.Where(u => u.Active);
+
+// CORRECT
+public Task<List<User>> GetActiveAsync(CancellationToken ct) =>
+    db.Users.AsNoTracking().Where(u => u.Active).ToListAsync(ct);
+```
+
+If you actually want streaming, return `IAsyncEnumerable<T>`:
+
+```csharp
+public IAsyncEnumerable<UserDto> StreamActive(CancellationToken ct) =>
+    db.Users.AsNoTracking().Where(u => u.Active)
+        .Select(u => new UserDto(u.Id, u.Email))
+        .AsAsyncEnumerable();
+```
+
+## 8. N+1 with `Include` chains missing or wrong
+
+```csharp
+// BAD - lazy proxies (if enabled) or repeated queries
+foreach (var o in db.Orders) {
+    Console.WriteLine(o.Customer.Name);
+}
+
+// CORRECT
+var orders = await db.Orders
+    .AsNoTracking()
+    .Include(o => o.Customer)
+    .Include(o => o.Items)
+    .AsSplitQuery()
+    .ToListAsync(ct);
+```
+
+`AsSplitQuery()` avoids the Cartesian-product explosion when including multiple collections.
+
+## 9. DI lifetime mismatch: singleton capturing scoped
+
+`DbContext` is registered as scoped by default. Injecting it into a singleton captures the first scope and reuses it for every request - a classic memory leak and concurrency bug.
+
+```csharp
+// BAD
+builder.Services.AddSingleton<ReportCache>();  // ReportCache(AppDb db)
+
+// CORRECT - register as scoped, or take IServiceScopeFactory and open scopes
+builder.Services.AddScoped<ReportCache>();
+
+// Or for a singleton that needs DB access:
+public sealed class BackgroundReport(IServiceScopeFactory scopes) : BackgroundService {
+    protected override async Task ExecuteAsync(CancellationToken ct) {
+        using var scope = scopes.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<AppDb>();
+        // use db within this scope
+    }
+}
+```
+
+## 10. CORS landmine: `AllowAnyOrigin()` + `AllowCredentials(true)`
+
+The browser rejects this combination. ASP.NET Core's `CorsMiddleware` throws `InvalidOperationException` at runtime when a request matches a policy that combines them.
+
+```csharp
+// BAD
+o.AddDefaultPolicy(p => p.AllowAnyOrigin().AllowAnyMethod().AllowCredentials());
+
+// CORRECT
+o.AddDefaultPolicy(p => p
+    .WithOrigins("https://app.example.com")
+    .AllowAnyMethod()
+    .AllowCredentials());
+```
+
+## 11. Static mutable state in controllers / endpoints
+
+```csharp
+// BAD
+public class CartController : ControllerBase {
+    private static Dictionary<int, Cart> _carts = new();  // shared across all requests
+}
+
+// CORRECT - inject a service backed by HybridCache, Redis, or the DB
+public sealed class CartController(ICartStore store) : ControllerBase { ... }
+```
+
+## 12. Hand-rolled JWT signing
+
+```csharp
+// BAD
+var token = HMACSHA256(headerPayload, "my-secret");
+var jwt = new JwtSecurityToken("issuer", "audience", claims, ...);
+
+// CORRECT - JwtBearer + an IdP, or MapIdentityApi for first-party SPA/mobile
+builder.Services.AddAuthentication(JwtBearerDefaults.AuthenticationScheme).AddJwtBearer(o => {
+    o.Authority = "https://auth.example.com";
+    o.Audience = "api";
+});
+```
+
+## 13. Hardcoded secrets / connection strings in code
+
+```csharp
+// BAD
+public class StripeClient {
+    private const string Key = "sk_live_abc123";
+}
+
+// CORRECT - IOptions + appsettings + env override
+builder.Services.Configure<StripeOptions>(builder.Configuration.GetSection("Stripe"));
+public sealed class StripeClient(IOptions<StripeOptions> opts) { /* opts.Value.SecretKey */ }
+```
+
+Use `dotnet user-secrets`, env vars, Azure Key Vault, or AWS Secrets Manager.
+
+## 14. Missing `CancellationToken` on async endpoints
+
+```csharp
+// BAD
+app.MapGet("/users", async (AppDb db) => await db.Users.ToListAsync());
+
+// CORRECT
+app.MapGet("/users", async (AppDb db, CancellationToken ct) =>
+    await db.Users.AsNoTracking().Select(u => new UserDto(u.Id, u.Email)).ToListAsync(ct));
+```
+
+ASP.NET Core supplies a token bound to the connection. Honoring it lets EF cancel queries when clients disconnect.
+
+## 15. String-interpolated log messages
+
+```csharp
+// BAD - kills structured logging, evaluates even when level is disabled
+logger.LogInformation($"User {userId} did {action}");
+
+// CORRECT
+logger.LogInformation("User {UserId} did {Action}", userId, action);
+```
+
+## 16. `ConfigureAwait(false)` randomly applied
+
+In ASP.NET Core there is no `SynchronizationContext`, so `ConfigureAwait(false)` is a no-op in application code. LLMs sometimes add it everywhere, sometimes remove it from library code where it is required. The rule:
+
+- **Application code (anything in your web project)**: do not add `ConfigureAwait(false)`. It is noise.
+- **Library code (NuGet packages you publish)**: do add `ConfigureAwait(false)` on every `await`. Otherwise consumers with a sync context will deadlock.
+
+## 17. Swashbuckle in a .NET 9 project
+
+The `webapi` template no longer ships Swashbuckle. .NET 9 includes `Microsoft.AspNetCore.OpenApi`.
+
+```csharp
+// BAD (still works, but redundant in .NET 9 templates)
+services.AddSwaggerGen();
+app.UseSwagger();
+app.UseSwaggerUI();
+
+// CORRECT
+services.AddOpenApi();
+app.MapOpenApi();
+// pair with Scalar.AspNetCore or Swashbuckle.AspNetCore.SwaggerUI for a UI
+```
+
+## 18. `await using` not used on disposable async resources
+
+```csharp
+// BAD
+using var conn = new NpgsqlConnection(cs);
+await conn.OpenAsync(ct);  // DisposeAsync never called
+
+// CORRECT
+await using var conn = new NpgsqlConnection(cs);
+await conn.OpenAsync(ct);
+```
+
+`IAsyncDisposable` is implemented by `DbContext`, `HttpResponseMessage`, transport-level connections, and many others. Use `await using` to invoke the async dispose path.
+
+## 19. `Task.Run` on top of `async` methods
+
+Wrapping an `async` method in `Task.Run` adds a thread-pool hop for nothing.
+
+```csharp
+// BAD
+await Task.Run(() => SomeAsyncMethod());
+
+// CORRECT
+await SomeAsyncMethod();
+```
+
+`Task.Run` is for CPU-bound work that you want off the request thread, not for async IO.
+
+## 20. `Newtonsoft.Json` packages still in csproj after migration
+
+After migrating off Newtonsoft, search the project file for leftover references:
+
+```xml
+<!-- BAD - leftover -->
+<PackageReference Include="Microsoft.AspNetCore.Mvc.NewtonsoftJson" Version="9.0.0" />
+<PackageReference Include="Newtonsoft.Json" Version="13.0.3" />
+```
+
+If nothing in the codebase uses `JsonConvert`, `JObject`, or `JArray`, remove the references.

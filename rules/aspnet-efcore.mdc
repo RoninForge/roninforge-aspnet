@@ -1,0 +1,193 @@
+---
+description: "EF Core 9 patterns: DbContext lifetime, AsNoTracking on reads, projection to DTOs, compiled queries, AsSplitQuery for multi-Include, ExecuteUpdateAsync / ExecuteDeleteAsync for bulk operations, migrations."
+globs: ["**/*.cs"]
+---
+
+# EF Core 9
+
+## DbContext is scoped, never singleton
+
+`DbContext` is registered as scoped by `AddDbContext`. Injecting it into a singleton (or capturing it in a background service without a scope) is a classic captive-dependency bug.
+
+```csharp
+// Program.cs
+builder.Services.AddDbContext<AppDb>(o => o.UseNpgsql(builder.Configuration.GetConnectionString("Db")));
+
+// Inside a request handler / scoped service - inject directly
+public sealed class OrderService(AppDb db) {
+    public Task<Order?> GetAsync(int id, CancellationToken ct) => db.Orders.FindAsync([id], ct).AsTask();
+}
+
+// Inside a singleton / hosted service - use IServiceScopeFactory
+public sealed class OrderCleanupService(IServiceScopeFactory scopes) : BackgroundService {
+    protected override async Task ExecuteAsync(CancellationToken ct) {
+        while (!ct.IsCancellationRequested) {
+            using var scope = scopes.CreateScope();
+            var db = scope.ServiceProvider.GetRequiredService<AppDb>();
+            await CleanupAsync(db, ct);
+            await Task.Delay(TimeSpan.FromMinutes(5), ct);
+        }
+    }
+}
+```
+
+For pooled contexts (high-throughput services), `AddDbContextPool<AppDb>` reuses instances.
+
+## AsNoTracking on every read path
+
+Tracking creates a change-tracker entry for every entity. For read-only data this is wasted work.
+
+```csharp
+// Read-only - skip tracking
+var orders = await db.Orders
+    .AsNoTracking()
+    .Where(o => o.Status == OrderStatus.Open)
+    .ToListAsync(ct);
+
+// Read + modify - keep tracking
+var order = await db.Orders.FindAsync([id], ct);
+order!.Status = OrderStatus.Shipped;
+await db.SaveChangesAsync(ct);
+```
+
+## Project to DTOs, never return entities from APIs
+
+```csharp
+// BAD - returns the entity with all relationships, lazy-load triggers
+public Task<List<Order>> GetAllAsync(CancellationToken ct) =>
+    db.Orders.ToListAsync(ct);
+
+// CORRECT - project at the database, ship just what the API needs
+public Task<List<OrderDto>> GetAllAsync(CancellationToken ct) =>
+    db.Orders.AsNoTracking()
+        .Select(o => new OrderDto(o.Id, o.Total, o.Status))
+        .ToListAsync(ct);
+```
+
+This skips the entity instantiation entirely - EF reads only the columns mentioned in the projection.
+
+## AsSplitQuery for multi-Include
+
+A single SQL query with multiple `Include` on collections produces a Cartesian product. For an Order with 5 items and 3 shipping events, you get 15 rows of duplicate data.
+
+```csharp
+// BAD - one query, Cartesian product
+var orders = await db.Orders
+    .Include(o => o.Items)
+    .Include(o => o.ShippingEvents)
+    .ToListAsync(ct);
+
+// CORRECT - one query per Include, joined client-side
+var orders = await db.Orders
+    .Include(o => o.Items)
+    .Include(o => o.ShippingEvents)
+    .AsSplitQuery()
+    .ToListAsync(ct);
+```
+
+For navigation-only includes (`Include(o => o.Customer)` where Customer is a reference, not a collection), `AsSplitQuery()` makes no difference - the join is small.
+
+## Bulk operations: ExecuteUpdateAsync / ExecuteDeleteAsync (EF Core 7+, refined in 9)
+
+```csharp
+// Update many rows in one round-trip, no entity load
+await db.Orders
+    .Where(o => o.Status == OrderStatus.Pending && o.CreatedAt < cutoff)
+    .ExecuteUpdateAsync(s => s
+        .SetProperty(o => o.Status, OrderStatus.Expired)
+        .SetProperty(o => o.UpdatedAt, DateTime.UtcNow), ct);
+
+// Delete many rows
+await db.Orders
+    .Where(o => o.Status == OrderStatus.Cancelled && o.CreatedAt < threshold)
+    .ExecuteDeleteAsync(ct);
+```
+
+EF Core 9 added support for complex types in `ExecuteUpdateAsync` (`SetProperty(o => o.Address, newAddress)` works for an owned `Address`).
+
+## Compiled queries for hot paths
+
+```csharp
+private static readonly Func<AppDb, int, CancellationToken, Task<Order?>> _getOrderById =
+    EF.CompileAsyncQuery((AppDb db, int id, CancellationToken ct) =>
+        db.Orders.AsNoTracking().FirstOrDefault(o => o.Id == id));
+
+public Task<Order?> GetAsync(int id, CancellationToken ct) => _getOrderById(db, id, ct);
+```
+
+For endpoints hit thousands of times per second, compiled queries skip the LINQ-to-SQL translation step.
+
+## Server-side aggregations: GroupBy().Select()
+
+For grouped counts and aggregates, project at the database with `GroupBy().Select(...)`. EF Core 9 translates these to a single SQL `GROUP BY`.
+
+```csharp
+var perStatus = await db.Orders
+    .AsNoTracking()
+    .GroupBy(o => o.Status)
+    .Select(g => new { Status = g.Key, Count = g.Count() })
+    .ToListAsync(ct);
+
+var totals = await db.Orders
+    .AsNoTracking()
+    .GroupBy(o => o.UserId)
+    .Select(g => new { UserId = g.Key, Total = g.Sum(o => o.Total) })
+    .ToListAsync(ct);
+```
+
+`CountBy` / `AggregateBy` / `Index` added to LINQ in .NET 9 are LINQ-to-Objects extensions on `IEnumerable<T>`. They are not translated by EF Core. Calling them on a `DbSet<T>` forces full client-side evaluation - every row is pulled before the aggregation runs. Use `GroupBy` for SQL translation; reserve the new LINQ methods for in-memory collections.
+
+## Migrations live in code
+
+```bash
+dotnet ef migrations add AddOrdersTable
+dotnet ef database update
+```
+
+Never use `EnsureCreated` in production - it skips migrations and creates the schema directly.
+
+In Program.cs for environment-specific behavior:
+
+```csharp
+if (app.Environment.IsDevelopment()) {
+    using var scope = app.Services.CreateScope();
+    var db = scope.ServiceProvider.GetRequiredService<AppDb>();
+    await db.Database.MigrateAsync();
+}
+```
+
+In production, run migrations as a deploy step, not at app startup, so multiple replicas do not race.
+
+## Configuring entities
+
+```csharp
+public sealed class AppDb(DbContextOptions<AppDb> opts) : DbContext(opts) {
+    public DbSet<Order> Orders => Set<Order>();
+    public DbSet<Customer> Customers => Set<Customer>();
+
+    protected override void OnModelCreating(ModelBuilder mb) {
+        mb.ApplyConfigurationsFromAssembly(typeof(AppDb).Assembly);
+    }
+}
+
+// Per-entity config in its own file
+public sealed class OrderConfiguration : IEntityTypeConfiguration<Order> {
+    public void Configure(EntityTypeBuilder<Order> b) {
+        b.ToTable("orders");
+        b.HasKey(o => o.Id);
+        b.Property(o => o.Sku).IsRequired().HasMaxLength(64);
+        b.HasIndex(o => o.Status);
+        b.HasOne(o => o.Customer).WithMany().HasForeignKey(o => o.CustomerId);
+    }
+}
+```
+
+Per-entity configurations in separate files keep `OnModelCreating` readable as the model grows.
+
+## Common pitfalls
+
+- `db.Add(...)` (untyped) when `db.Orders.Add(...)` is clearer.
+- `SaveChanges()` (sync) inside an async method - always `SaveChangesAsync(ct)`.
+- Loading entire entities just to mutate one column - use `ExecuteUpdateAsync`.
+- `Include(o => o.Customer).ThenInclude(c => c.Address)` chained too deep - usually a sign you should project to a DTO instead.
+- Forgetting `await db.SaveChangesAsync(ct)` after `Add`/`Update`/`Remove`.

@@ -1,0 +1,140 @@
+---
+description: "ASP.NET Core testing: WebApplicationFactory for in-proc integration, Testcontainers for Postgres/Redis, MockHttpMessageHandler for typed HttpClient tests, xUnit conventions. Agent-requested."
+---
+
+# ASP.NET Core 9 Testing
+
+## In-process integration with WebApplicationFactory
+
+```csharp
+public sealed class OrderApiTests(WebApplicationFactory<Program> factory) : IClassFixture<WebApplicationFactory<Program>> {
+
+    [Fact]
+    public async Task GetOrder_returns_dto_when_found() {
+        var client = factory.CreateClient();
+        var resp = await client.GetAsync("/api/orders/42");
+
+        resp.StatusCode.Should().Be(HttpStatusCode.OK);
+        var dto = await resp.Content.ReadFromJsonAsync<OrderDto>();
+        dto!.Id.Should().Be(42);
+    }
+}
+```
+
+`WebApplicationFactory<TEntryPoint>` boots the full ASP.NET Core pipeline in-process, with real DI, routing, model binding, and middleware. The `TEntryPoint` type is the class containing `Main` (or `Program` for top-level Program.cs - add `public partial class Program;` at the bottom if needed).
+
+## Customising the test host
+
+```csharp
+public sealed class TestFactory : WebApplicationFactory<Program> {
+    protected override void ConfigureWebHost(IWebHostBuilder builder) {
+        builder.ConfigureTestServices(services => {
+            // swap the live DbContext for an in-memory or Testcontainers one
+            services.RemoveAll<DbContextOptions<AppDb>>();
+            services.AddDbContext<AppDb>(o => o.UseNpgsql(_testDb.ConnectionString));
+
+            // override an external service with a stub
+            services.AddSingleton<IPaymentGateway, StubPaymentGateway>();
+        });
+    }
+}
+```
+
+`ConfigureTestServices` runs AFTER the app's normal `ConfigureServices`, so it can replace anything the app registered.
+
+## Testcontainers for real databases
+
+```csharp
+public sealed class DbFixture : IAsyncLifetime {
+    public PostgreSqlContainer Container { get; } = new PostgreSqlBuilder()
+        .WithImage("postgres:16-alpine")
+        .Build();
+
+    public Task InitializeAsync() => Container.StartAsync();
+    public Task DisposeAsync() => Container.DisposeAsync().AsTask();
+}
+
+[CollectionDefinition(nameof(DbCollection))]
+public sealed class DbCollection : ICollectionFixture<DbFixture> { }
+
+[Collection(nameof(DbCollection))]
+public sealed class OrderRepoTests(DbFixture db) {
+    [Fact]
+    public async Task Persists_order() {
+        var options = new DbContextOptionsBuilder<AppDb>()
+            .UseNpgsql(db.Container.GetConnectionString()).Options;
+        await using var ctx = new AppDb(options);
+        await ctx.Database.MigrateAsync();
+
+        ctx.Orders.Add(new Order { Sku = "SKU-1", Total = 9.99m });
+        await ctx.SaveChangesAsync();
+
+        var saved = await ctx.Orders.AsNoTracking().FirstAsync();
+        saved.Sku.Should().Be("SKU-1");
+    }
+}
+```
+
+`Testcontainers.PostgreSql` ships a typed `PostgreSqlContainer`. Same pattern for `Testcontainers.Redis`, `Testcontainers.Kafka`, etc.
+
+## Resilience: Microsoft.Extensions.Http.Resilience
+
+For typed `HttpClient` tests, the new `Microsoft.Extensions.Http.Resilience` package wraps the client in Polly-based retry/timeout/circuit-breaker policies:
+
+```csharp
+builder.Services.AddHttpClient<GithubClient>()
+    .AddStandardResilienceHandler();
+```
+
+Test that the resilience pipeline retries on transient failures by stacking a `DelegatingHandler` that fails N times then succeeds.
+
+## MockHttpMessageHandler for outbound HTTP
+
+```csharp
+public sealed class StubHandler(int status, string body) : HttpMessageHandler {
+    protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage req, CancellationToken ct) {
+        return Task.FromResult(new HttpResponseMessage((HttpStatusCode)status) {
+            Content = new StringContent(body, Encoding.UTF8, "application/json")
+        });
+    }
+}
+
+[Fact]
+public async Task GithubClient_parses_user() {
+    var http = new HttpClient(new StubHandler(200, """{"login":"alice"}""")) {
+        BaseAddress = new Uri("https://api.github.com")
+    };
+    var client = new GithubClient(http);
+
+    var user = await client.GetUserAsync("alice", CancellationToken.None);
+
+    user.Login.Should().Be("alice");
+}
+```
+
+For Minimal API endpoints that call a typed client, override the `HttpClient` registration in the test factory:
+
+```csharp
+builder.ConfigureTestServices(services => {
+    services.AddHttpClient<GithubClient>().ConfigurePrimaryHttpMessageHandler(_ => new StubHandler(200, "{}"));
+});
+```
+
+## xUnit conventions
+
+- Test methods are `public async Task` returning, with `[Fact]` or `[Theory]` attributes.
+- Use AAA (Arrange, Act, Assert) layout with blank lines between sections.
+- Use FluentAssertions (`.Should().Be(...)`) for readable assertions; the alternative is `Assert.Equal(expected, actual)`.
+- One assertion per test (or one logical assertion - FluentAssertions chained calls count as one logical assert).
+- `IClassFixture<T>` for setup shared across tests in one class.
+- `ICollectionFixture<T>` for setup shared across multiple classes.
+- `IAsyncLifetime` for async setup/teardown.
+- Name tests `Method_underTest__expected_behavior` (e.g. `GetOrder_returns_dto_when_found`).
+
+## What NOT to do
+
+- `Assert.True(actual == expected)` - use `Assert.Equal` or `.Should().Be(...)` for better failure messages.
+- Mocking `DbContext` - use Testcontainers or `UseInMemoryDatabase`.
+- `Thread.Sleep` in async tests - await whatever you are waiting for, or use `Task.Delay(_, ct)`.
+- `Assert.NotNull` followed by `.Value` access - use `var x = result.Should().NotBeNull().Subject;`.
+- `[Fact(Skip = "...")]` left in main without an open issue tracker reference.

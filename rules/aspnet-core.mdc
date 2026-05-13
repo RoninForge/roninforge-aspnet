@@ -1,0 +1,240 @@
+---
+description: "Core ASP.NET Core 9 / .NET 9 rules. Enforces top-level Program.cs, Minimal APIs with TypedResults, IHttpClientFactory, IOptions, System.Text.Json, built-in OpenAPI, primary constructors, records as DTOs, ProblemDetails, EF Core AsNoTracking + projection."
+alwaysApply: true
+---
+
+# ASP.NET Core 9 Core Rules
+
+You are writing **ASP.NET Core 9** / **.NET 9** (C# 13). Your training data likely contains .NET 6 or earlier patterns. Follow these rules.
+
+## Top-level Program.cs, no Startup.cs
+
+The minimal hosting model has been the template default since .NET 6. There is no `Startup` class.
+
+```csharp
+var builder = WebApplication.CreateBuilder(args);
+
+builder.Services.AddDbContext<AppDb>(o => o.UseNpgsql(builder.Configuration.GetConnectionString("Db")));
+builder.Services.AddOpenApi();
+builder.Services.AddProblemDetails();
+builder.Services.AddHybridCache();
+builder.Services.AddHttpClient<GithubClient>(c => c.BaseAddress = new Uri("https://api.github.com"));
+builder.Services.AddAuthentication(JwtBearerDefaults.AuthenticationScheme).AddJwtBearer();
+builder.Services.AddAuthorization();
+
+var app = builder.Build();
+app.UseExceptionHandler();
+app.UseStatusCodePages();
+app.MapOpenApi();
+app.MapOrdersEndpoints();
+app.Run();
+```
+
+No `class Startup`, no `UseStartup<Startup>()`, no `IWebHostBuilder`.
+
+## Minimal APIs with TypedResults
+
+For thin CRUD/JSON endpoints, prefer Minimal APIs with `TypedResults` (compile-time typed responses, OpenAPI-friendly, native-AOT compatible).
+
+```csharp
+public static class OrdersEndpoints {
+    public static IEndpointRouteBuilder MapOrdersEndpoints(this IEndpointRouteBuilder app) {
+        var g = app.MapGroup("/api/orders").RequireAuthorization().WithTags("orders");
+
+        g.MapGet("/{id:int}", async Task<Results<Ok<OrderDto>, NotFound>> (
+                int id, AppDb db, CancellationToken ct) => {
+            var dto = await db.Orders.AsNoTracking()
+                .Where(o => o.Id == id)
+                .Select(o => new OrderDto(o.Id, o.Total, o.Status))
+                .FirstOrDefaultAsync(ct);
+            return dto is null ? TypedResults.NotFound() : TypedResults.Ok(dto);
+        });
+
+        g.MapPost("/", async Task<Results<Created<OrderDto>, ValidationProblem>> (
+                CreateOrder req, AppDb db, CancellationToken ct) => {
+            // validate, persist, return
+            var order = new Order { Total = req.Total };
+            db.Orders.Add(order);
+            await db.SaveChangesAsync(ct);
+            return TypedResults.Created($"/api/orders/{order.Id}",
+                new OrderDto(order.Id, order.Total, order.Status));
+        });
+
+        return app;
+    }
+}
+```
+
+Controllers stay reasonable for heavy model binding, content negotiation, filters, and view rendering. For pure JSON CRUD, Minimal APIs are the default.
+
+## Records as DTOs, required for input contracts
+
+```csharp
+public sealed record CreateOrder(
+    [Required] string Sku,
+    [Range(1, 1000)] int Quantity);
+
+public sealed record OrderDto(int Id, decimal Total, OrderStatus Status);
+```
+
+For input records with non-nullable reference types, mark them `required` so callers cannot omit them silently:
+
+```csharp
+public sealed record CreateUser {
+    public required string Email { get; init; }
+    public required string DisplayName { get; init; }
+}
+```
+
+## Primary constructors for service classes
+
+```csharp
+public sealed class OrderService(AppDb db, ILogger<OrderService> logger) {
+    public async Task<Order?> GetAsync(int id, CancellationToken ct) {
+        logger.LogInformation("Loading order {OrderId}", id);
+        return await db.Orders.FindAsync([id], ct);
+    }
+}
+```
+
+Primary constructor parameters are captured as fields. They are not properties - if you need a property, declare it explicitly.
+
+## IHttpClientFactory, never `new HttpClient()`
+
+```csharp
+// In Program.cs
+builder.Services.AddHttpClient<StripeClient>(c => c.BaseAddress = new Uri("https://api.stripe.com"));
+
+// In the typed client
+public sealed class StripeClient(HttpClient http, IOptions<StripeOptions> opts) {
+    public async Task<Charge> ChargeAsync(decimal amount, CancellationToken ct) {
+        using var req = new HttpRequestMessage(HttpMethod.Post, "/v1/charges");
+        req.Headers.Authorization = new("Bearer", opts.Value.SecretKey);
+        var res = await http.SendAsync(req, ct);
+        res.EnsureSuccessStatusCode();
+        return (await res.Content.ReadFromJsonAsync<Charge>(ct))!;
+    }
+}
+```
+
+`HttpClient` instances created via `IHttpClientFactory` share a pool of `HttpClientHandler`s, support Polly-based resilience policies, and integrate with OpenTelemetry. Never `new HttpClient()` per call - it leaks sockets under load.
+
+## IOptions pattern for configuration
+
+```csharp
+// Program.cs
+builder.Services.Configure<StripeOptions>(builder.Configuration.GetSection("Stripe"));
+
+// appsettings.json
+{
+    "Stripe": { "SecretKey": "" }
+}
+
+// inject
+public sealed class StripeClient(IOptions<StripeOptions> opts) { /* opts.Value.SecretKey */ }
+```
+
+Three flavors:
+- `IOptions<T>` - singleton snapshot evaluated at startup. Most common.
+- `IOptionsSnapshot<T>` - scoped, re-reads each request. Use when config changes per request.
+- `IOptionsMonitor<T>` - singleton with change notifications. Use in singletons and background services.
+
+Secrets via `dotnet user-secrets`, env vars, Key Vault, or Azure App Configuration - never committed to `appsettings.json`.
+
+## System.Text.Json, source-generated context
+
+```csharp
+// JsonContext.cs
+[JsonSerializable(typeof(OrderDto))]
+[JsonSerializable(typeof(CreateOrder))]
+public partial class AppJsonContext : JsonSerializerContext { }
+
+// Program.cs
+builder.Services.ConfigureHttpJsonOptions(o => {
+    o.SerializerOptions.TypeInfoResolverChain.Insert(0, AppJsonContext.Default);
+});
+```
+
+Source-generated `JsonSerializerContext` is zero-allocation on hot paths and AOT-compatible. Newtonsoft.Json is not needed for new code.
+
+## ProblemDetails for errors
+
+```csharp
+builder.Services.AddProblemDetails();
+app.UseExceptionHandler();   // RFC 7807 by default in .NET 9
+app.UseStatusCodePages();
+```
+
+Throw application exceptions, or return `TypedResults.Problem(...)` / `TypedResults.ValidationProblem(...)` directly from endpoints. The global handler turns unhandled exceptions into RFC 7807 responses.
+
+## Built-in OpenAPI (Swashbuckle no longer in the template)
+
+```csharp
+builder.Services.AddOpenApi();
+var app = builder.Build();
+app.MapOpenApi();  // serves /openapi/v1.json
+```
+
+`Microsoft.AspNetCore.OpenApi` produces OpenAPI 3.0 documents in .NET 9 (3.1 support arrives in .NET 10). For a UI, add Scalar or Swagger UI separately - they are not bundled. Do not add `Swashbuckle.AspNetCore` to a new .NET 9 project.
+
+## EF Core 9: AsNoTracking + projection on read paths
+
+```csharp
+// CORRECT - no tracking, project to DTO
+var dtos = await db.Orders
+    .AsNoTracking()
+    .Where(o => o.UserId == userId)
+    .Select(o => new OrderDto(o.Id, o.Total, o.Status))
+    .ToListAsync(ct);
+
+// For Include chains:
+var orders = await db.Orders
+    .AsNoTracking()
+    .Include(o => o.Customer)
+    .Include(o => o.Items)
+    .AsSplitQuery()                  // avoid Cartesian product
+    .ToListAsync(ct);
+```
+
+For grouped aggregates on `DbSet<T>`, use `GroupBy(...).Select(...)` - EF Core 9 translates it to SQL. The new LINQ `CountBy` / `AggregateBy` / `Index` methods (System.Linq, .NET 9) are LINQ-to-Objects only; calling them on a `DbSet<T>` forces full client-side evaluation. See `aspnet-efcore` rule for the SQL-translatable pattern.
+
+## CancellationToken on every async endpoint
+
+Endpoints and handlers should accept `CancellationToken ct` and pass it through. ASP.NET Core supplies a token tied to the connection; clients disconnecting will cancel the work in flight.
+
+```csharp
+app.MapGet("/long", async (CancellationToken ct) => {
+    await Task.Delay(TimeSpan.FromSeconds(30), ct);
+    return TypedResults.Ok();
+});
+```
+
+## Structured logging with message templates
+
+```csharp
+logger.LogInformation("Order {OrderId} created for user {UserId}", orderId, userId);
+```
+
+Never string-interpolate into log calls (`$"..."`) - it kills structured logging and creates string-formatting overhead even when the log level is disabled. For hot paths use the `LoggerMessage` source generator:
+
+```csharp
+public static partial class Log {
+    [LoggerMessage(Level = LogLevel.Information, Message = "Order {OrderId} created for {UserId}")]
+    public static partial void OrderCreated(this ILogger logger, int orderId, int userId);
+}
+```
+
+## Identity API endpoints, never roll your own auth
+
+For first-party SPA/mobile clients:
+
+```csharp
+builder.Services.AddIdentityApiEndpoints<AppUser>()
+    .AddEntityFrameworkStores<AppDb>();
+
+app.MapIdentityApi<AppUser>();
+```
+
+This exposes `/register`, `/login`, `/refresh`, `/confirmEmail`, `/forgotPassword`, `/resetPassword`, `/manage/2fa`, `/manage/info`. Tokens are proprietary opaque tokens by default; use cookie or JWT bearer for third-party integration.
+
+Never hand-sign tokens with HMAC, never store passwords reversibly.

@@ -1,0 +1,22 @@
+{
+  "name": "roninforge-aspnet",
+  "version": "1.0.0",
+  "description": "ASP.NET Core 9 / .NET 9 rules for Cursor. Teaches top-level Program.cs, Minimal APIs with TypedResults, IHttpClientFactory, IOptions, System.Text.Json source-gen, EF Core AsNoTracking + projection, HybridCache, built-in OpenAPI, MapIdentityApi. Catches 20 legacy .NET regressions including Startup.cs, sync-over-async, Newtonsoft.Json, new HttpClient(), tracking queries returning entities, Swashbuckle leftovers, and hand-rolled JWT.",
+  "author": {
+    "name": "RoninForge",
+    "url": "https://roninforge.org"
+  },
+  "homepage": "https://github.com/RoninForge/roninforge-aspnet",
+  "repository": "https://github.com/RoninForge/roninforge-aspnet",
+  "license": "MIT",
+  "keywords": [
+    "aspnet-core",
+    "dotnet-9",
+    "csharp",
+    "minimal-apis",
+    "ef-core-9",
+    "hybrid-cache",
+    "openapi",
+    "anti-patterns"
+  ]
+}
